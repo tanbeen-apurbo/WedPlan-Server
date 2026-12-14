@@ -664,6 +664,221 @@ app.delete(
 )
 
 /* -------------------------------------------------------------------------- */
+/* Bookings                                                                   */
+/* -------------------------------------------------------------------------- */
+
+app.post(
+  "/api/bookings",
+  requireAuth,
+  requireRole("customer"),
+  async (req, res) => {
+    try {
+      const body = req.body ?? {}
+      const serviceId = clean(body.serviceId, 40)
+      const eventDate = clean(body.eventDate, 40)
+      const eventLocation = clean(body.eventLocation, 160)
+      const message = clean(body.message, 1000)
+
+      if (!serviceId || !eventDate || !eventLocation) {
+        res.status(400).json({
+          error: "Event date and event location are required.",
+        })
+        return
+      }
+
+      const parsedDate = new Date(eventDate)
+      if (Number.isNaN(parsedDate.getTime())) {
+        res.status(400).json({ error: "Enter a valid event date." })
+        return
+      }
+      const today = new Date()
+      today.setHours(0, 0, 0, 0)
+      if (parsedDate < today) {
+        res.status(400).json({ error: "Event date cannot be in the past." })
+        return
+      }
+
+      const service = await servicesCollection.findOne({
+        _id: toObjectId(serviceId),
+      })
+      if (!service) {
+        res.status(404).json({ error: "Service not found." })
+        return
+      }
+      if (service.status !== "approved" || service.isActive === false) {
+        res.status(400).json({
+          error: "This service is not currently accepting bookings.",
+        })
+        return
+      }
+      if (String(service.vendorId) === req.userId) {
+        res.status(403).json({ error: "You cannot book your own service." })
+        return
+      }
+
+      const duplicate = await bookingsCollection.findOne({
+        customerId: req.userId,
+        serviceId,
+        eventDate,
+        status: { $in: ["pending", "accepted"] },
+      })
+      if (duplicate) {
+        res.status(409).json({
+          error:
+            "You already have an active booking request for this service on that date.",
+        })
+        return
+      }
+
+      const booking = {
+        serviceId,
+        serviceName: service.serviceName,
+        serviceImage: service.images?.[0] ?? "",
+        category: service.category,
+        price: service.price,
+        vendorId: service.vendorId,
+        vendorName: service.businessName || service.vendorName || "",
+        vendorEmail: service.vendorEmail ?? "",
+        customerId: req.userId,
+        customerName: req.user.name ?? "",
+        customerEmail: req.user.email ?? "",
+        customerImage: req.user.image ?? "",
+        eventDate,
+        eventLocation,
+        message,
+        status: "pending",
+        createdAt: new Date(),
+      }
+
+      const result = await bookingsCollection.insertOne(booking)
+      res.status(201).json({
+        booking: { ...booking, _id: result.insertedId },
+        message: "Booking request sent to the vendor.",
+      })
+    } catch (error) {
+      console.error("[bookings:create]", error)
+      res.status(500).json({ error: "Could not submit this booking request." })
+    }
+  }
+)
+
+app.get(
+  "/api/bookings/mine",
+  requireAuth,
+  requireRole("customer"),
+  async (req, res) => {
+    try {
+      const bookings = await bookingsCollection
+        .find({ customerId: req.userId })
+        .sort({ createdAt: -1 })
+        .toArray()
+      res.json({ bookings })
+    } catch (error) {
+      console.error("[bookings:mine]", error)
+      res.status(500).json({ error: "Could not load your bookings." })
+    }
+  }
+)
+
+app.patch(
+  "/api/bookings/:id/cancel",
+  requireAuth,
+  requireRole("customer"),
+  async (req, res) => {
+    try {
+      const booking = await bookingsCollection.findOne({
+        _id: toObjectId(req.params.id),
+      })
+      if (!booking) {
+        res.status(404).json({ error: "Booking not found." })
+        return
+      }
+      if (String(booking.customerId) !== req.userId) {
+        res.status(403).json({ error: "You can only cancel your own bookings." })
+        return
+      }
+      if (booking.status !== "pending") {
+        res.status(400).json({
+          error: "Only pending booking requests can be cancelled.",
+        })
+        return
+      }
+
+      await bookingsCollection.updateOne(
+        { _id: toObjectId(req.params.id) },
+        { $set: { status: "cancelled", updatedAt: new Date() } }
+      )
+      res.json({ message: "Booking request cancelled." })
+    } catch (error) {
+      console.error("[bookings:cancel]", error)
+      res.status(500).json({ error: "Could not cancel this booking." })
+    }
+  }
+)
+
+app.get(
+  "/api/vendor/bookings",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    try {
+      const bookings = await bookingsCollection
+        .find({ vendorId: req.userId })
+        .sort({ createdAt: -1 })
+        .toArray()
+      res.json({ bookings })
+    } catch (error) {
+      console.error("[vendor:bookings]", error)
+      res.status(500).json({ error: "Could not load booking requests." })
+    }
+  }
+)
+
+app.patch(
+  "/api/vendor/bookings/:id",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    try {
+      const status = clean(req.body?.status, 20)
+      if (!["accepted", "rejected"].includes(status)) {
+        res.status(400).json({ error: "Choose accept or reject." })
+        return
+      }
+
+      const booking = await bookingsCollection.findOne({
+        _id: toObjectId(req.params.id),
+      })
+      if (!booking) {
+        res.status(404).json({ error: "Booking not found." })
+        return
+      }
+      if (String(booking.vendorId) !== req.userId) {
+        res.status(403).json({
+          error: "You can only manage bookings for your own services.",
+        })
+        return
+      }
+      if (booking.status !== "pending") {
+        res.status(400).json({
+          error: "This request has already been processed.",
+        })
+        return
+      }
+
+      await bookingsCollection.updateOne(
+        { _id: toObjectId(req.params.id) },
+        { $set: { status, updatedAt: new Date() } }
+      )
+      res.json({ message: `Booking request ${status}.` })
+    } catch (error) {
+      console.error("[vendor:booking-update]", error)
+      res.status(500).json({ error: "Could not update this booking." })
+    }
+  }
+)
+
+/* -------------------------------------------------------------------------- */
 /* Errors + bootstrap                                                         */
 /* -------------------------------------------------------------------------- */
 
