@@ -1227,6 +1227,231 @@ app.get(
 )
 
 /* -------------------------------------------------------------------------- */
+/* Admin                                                                      */
+/* -------------------------------------------------------------------------- */
+
+app.get(
+  "/api/admin/users",
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+    try {
+      const query = {}
+      const search = clean(req.query.search, 120)
+      if (search) {
+        query.$or = [
+          { name: { $regex: search, $options: "i" } },
+          { email: { $regex: search, $options: "i" } },
+        ]
+      }
+      const role = clean(req.query.role, 20)
+      if (["admin", "vendor", "customer"].includes(role)) query.role = role
+
+      const users = await usersCollection
+        .find(query, {
+          projection: {
+            name: 1,
+            email: 1,
+            image: 1,
+            role: 1,
+            isBlocked: 1,
+            premium: 1,
+            subscriptionPlan: 1,
+            businessName: 1,
+            createdAt: 1,
+          },
+        })
+        .sort({ createdAt: -1 })
+        .limit(300)
+        .toArray()
+
+      res.json({ users: users.map(publicUser) })
+    } catch (error) {
+      console.error("[admin:users]", error)
+      res.status(500).json({ error: "Could not load users." })
+    }
+  }
+)
+
+app.patch(
+  "/api/admin/users/:id/block",
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+    try {
+      const target = await findUserById(req.params.id)
+      if (!target) {
+        res.status(404).json({ error: "User not found." })
+        return
+      }
+      if (userIdOf(target) === req.userId) {
+        res.status(400).json({ error: "You cannot block your own account." })
+        return
+      }
+      if (target.role === "admin") {
+        res.status(403).json({ error: "Admin accounts cannot be blocked." })
+        return
+      }
+
+      const blocked = req.body?.blocked === true
+      await usersCollection.updateOne(
+        { _id: toObjectId(target._id) },
+        { $set: { isBlocked: blocked, updatedAt: new Date() } }
+      )
+
+      if (blocked) {
+        await db
+          .collection("session")
+          .deleteMany({ userId: target._id })
+          .catch(() => {})
+      }
+
+      const fresh = await findUserById(target._id)
+      res.json({
+        user: publicUser(fresh),
+        message: blocked ? "User blocked." : "User unblocked.",
+      })
+    } catch (error) {
+      console.error("[admin:block]", error)
+      res.status(500).json({ error: "Could not update this user." })
+    }
+  }
+)
+
+app.get(
+  "/api/admin/services",
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+    try {
+      const query = {}
+      const search = clean(req.query.search, 120)
+      if (search) {
+        query.$or = [
+          { serviceName: { $regex: search, $options: "i" } },
+          { vendorName: { $regex: search, $options: "i" } },
+          { location: { $regex: search, $options: "i" } },
+        ]
+      }
+      const status = clean(req.query.status, 20)
+      if (SERVICE_STATUSES.includes(status)) query.status = status
+
+      const services = await servicesCollection
+        .find(query)
+        .sort({ createdAt: -1 })
+        .limit(300)
+        .toArray()
+      res.json({ services })
+    } catch (error) {
+      console.error("[admin:services]", error)
+      res.status(500).json({ error: "Could not load services." })
+    }
+  }
+)
+
+app.patch(
+  "/api/admin/services/:id/status",
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+    try {
+      const status = clean(req.body?.status, 20)
+      if (!SERVICE_STATUSES.includes(status)) {
+        res.status(400).json({ error: "Invalid service status." })
+        return
+      }
+
+      const service = await servicesCollection.findOne({
+        _id: toObjectId(req.params.id),
+      })
+      if (!service) {
+        res.status(404).json({ error: "Service not found." })
+        return
+      }
+
+      await servicesCollection.updateOne(
+        { _id: toObjectId(req.params.id) },
+        {
+          $set: {
+            status,
+            isActive: status === "approved",
+            reviewedBy: req.userId,
+            reviewedAt: new Date(),
+            updatedAt: new Date(),
+          },
+        }
+      )
+
+      const fresh = await servicesCollection.findOne({
+        _id: toObjectId(req.params.id),
+      })
+      res.json({ service: fresh, message: `Service ${status}.` })
+    } catch (error) {
+      console.error("[admin:service-status]", error)
+      res.status(500).json({ error: "Could not update this service." })
+    }
+  }
+)
+
+app.delete(
+  "/api/admin/services/:id",
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+    try {
+      const result = await servicesCollection.deleteOne({
+        _id: toObjectId(req.params.id),
+      })
+      if (result.deletedCount === 0) {
+        res.status(404).json({ error: "Service not found." })
+        return
+      }
+      res.json({ message: "Service deleted." })
+    } catch (error) {
+      console.error("[admin:service-delete]", error)
+      res.status(500).json({ error: "Could not delete this service." })
+    }
+  }
+)
+
+app.get(
+  "/api/admin/transactions",
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+    try {
+      const transactions = await transactionsCollection
+        .find({})
+        .sort({ createdAt: -1 })
+        .limit(300)
+        .toArray()
+      res.json({ transactions })
+    } catch (error) {
+      console.error("[admin:transactions]", error)
+      res.status(500).json({ error: "Could not load transactions." })
+    }
+  }
+)
+
+app.get(
+  "/api/vendor/transactions",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    try {
+      const transactions = await transactionsCollection
+        .find({ vendorId: req.userId })
+        .sort({ createdAt: -1 })
+        .toArray()
+      res.json({ transactions })
+    } catch (error) {
+      console.error("[vendor:transactions]", error)
+      res.status(500).json({ error: "Could not load transactions." })
+    }
+  }
+)
+
+/* -------------------------------------------------------------------------- */
 /* Errors + bootstrap                                                         */
 /* -------------------------------------------------------------------------- */
 
