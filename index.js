@@ -363,6 +363,91 @@ app.patch("/api/users/me", requireAuth, async (req, res) => {
 })
 
 /* -------------------------------------------------------------------------- */
+/* Services — public                                                          */
+/* -------------------------------------------------------------------------- */
+
+app.get("/api/services", async (req, res) => {
+  try {
+    const query = { ...publicServiceFilter() }
+
+    const search = clean(req.query.search, 80)
+    if (search) {
+      query.$or = [
+        { serviceName: { $regex: search, $options: "i" } },
+        { description: { $regex: search, $options: "i" } },
+        { vendorName: { $regex: search, $options: "i" } },
+      ]
+    }
+    if (clean(req.query.category)) query.category = clean(req.query.category)
+    if (clean(req.query.location)) {
+      query.location = { $regex: clean(req.query.location), $options: "i" }
+    }
+    if (clean(req.query.vendorId)) query.vendorId = clean(req.query.vendorId)
+
+    let sort = { createdAt: -1 }
+    if (req.query.sort === "price_asc") sort = { price: 1 }
+    if (req.query.sort === "price_desc") sort = { price: -1 }
+
+    const limit = Math.min(Number(req.query.limit) || 60, 100)
+    const services = await servicesCollection
+      .find(query)
+      .sort(sort)
+      .limit(limit)
+      .toArray()
+
+    res.json({ services, total: services.length })
+  } catch (error) {
+    console.error("[services:list]", error)
+    res.status(500).json({ error: "Could not load services." })
+  }
+})
+
+app.get("/api/services/featured", async (_req, res) => {
+  try {
+    const services = await servicesCollection
+      .find(publicServiceFilter())
+      .sort({ createdAt: -1 })
+      .limit(6)
+      .toArray()
+    res.json({ services })
+  } catch (error) {
+    console.error("[services:featured]", error)
+    res.status(500).json({ error: "Could not load featured services." })
+  }
+})
+
+app.get("/api/services/:id", async (req, res) => {
+  try {
+    const service = await servicesCollection.findOne({
+      _id: toObjectId(req.params.id),
+    })
+
+    if (!service) {
+      res.status(404).json({ error: "This service could not be found." })
+      return
+    }
+
+    if (service.status !== "approved" || service.isActive === false) {
+      const authResult = await getSessionUser(req)
+      const user = authResult?.user
+      const allowed =
+        user &&
+        (user.role === "admin" || userIdOf(user) === String(service.vendorId))
+
+      if (!allowed) {
+        res.status(404).json({ error: "This service is not available." })
+        return
+      }
+    }
+
+    res.json({ service })
+  } catch (error) {
+    console.error("[services:detail]", error)
+    res.status(500).json({ error: "Could not load this service." })
+  }
+})
+
+/* -------------------------------------------------------------------------- */
 /* Errors + bootstrap                                                         */
 /* -------------------------------------------------------------------------- */
 
