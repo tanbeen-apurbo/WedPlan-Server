@@ -23,7 +23,26 @@ npm run seed            # demo users + 10 wedding services
 npm run dev             # http://localhost:5000 (watch mode)
 ```
 
-Health check: `GET http://localhost:5000/api/health` → `{ "ok": true }`.
+Health check: `GET http://localhost:5000/api/health` pings MongoDB and
+returns `{ ok, service, database, uptimeSeconds, latencyMs, time }` — `503` with
+`ok: false` if the database is unreachable. The process also logs each request
+(`[http] METHOD path -> status (ms)`) and closes the HTTP server + Mongo client on
+`SIGINT`/`SIGTERM` for clean deploys.
+
+### Smoke test
+
+With the server running and the demo data seeded:
+
+```bash
+npm run smoke
+```
+
+The suite exercises the public endpoints, sign-in for all three roles, role
+guards, the booking lifecycle, duplicate/self-booking rules, the free-plan
+limit, Stripe checkout creation and fake-session rejection, admin approvals and
+block/unblock with session revocation. Bookings it creates are deleted from
+MongoDB at the end. Point it at another deployment with `SMOKE_BASE_URL` (and
+optional `CLIENT_URL` / demo credential overrides).
 
 ### Environment variables
 
@@ -82,7 +101,7 @@ cookie or an `Authorization: Bearer <token>` header. Errors look like
 | Method | Endpoint | Description |
 | --- | --- | --- |
 | `GET` | `/` | Service banner |
-| `GET` | `/api/health` | Liveness + DB status |
+| `GET` | `/api/health` | MongoDB ping, uptime and latency (503 when the DB is down) |
 | `GET` | `/api/categories` | Categories with approved-listing counts |
 | `GET` | `/api/services` | Approved + active services (`search`, `category`, `location`, `minPrice`, `maxPrice`, `sort`, `limit`) |
 | `GET` | `/api/services/featured` | Six featured services |
