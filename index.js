@@ -11,6 +11,7 @@ import {
   connectMongo,
   db,
   findUserById,
+  mongoClient,
   toObjectId,
   userIdOf,
 } from "./db.js"
@@ -224,8 +225,27 @@ app.get("/", (_req, res) => {
   res.json({ ok: true, service: "WedPlan API" })
 })
 
-app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, time: new Date().toISOString() })
+app.get("/api/health", async (_req, res) => {
+  const startedAt = Date.now()
+  try {
+    await db.command({ ping: 1 })
+    res.json({
+      ok: true,
+      service: "WedPlan API",
+      database: "connected",
+      uptimeSeconds: Math.round(process.uptime()),
+      latencyMs: Date.now() - startedAt,
+      time: new Date().toISOString(),
+    })
+  } catch (error) {
+    console.error("[health]", error)
+    res.status(503).json({
+      ok: false,
+      service: "WedPlan API",
+      database: "unavailable",
+      time: new Date().toISOString(),
+    })
+  }
 })
 
 app.get("/api/categories", async (_req, res) => {
@@ -1480,7 +1500,7 @@ async function ensureIndexes() {
 await connectMongo()
 await ensureIndexes()
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`[wedplan] API listening on http://localhost:${PORT}`)
   console.log(`[wedplan] allowed client origins: ${CLIENT_URLS.join(", ")}`)
   console.log(
@@ -1489,3 +1509,34 @@ app.listen(PORT, () => {
     )}`
   )
 })
+
+/**
+ * Close the HTTP server and the Mongo client on deploy/restart signals so
+ * in-flight requests finish and Atlas does not keep dead connections around.
+ */
+let shuttingDown = false
+async function shutdown(signal) {
+  if (shuttingDown) return
+  shuttingDown = true
+  console.log(`[wedplan] ${signal} received — shutting down`)
+
+  const forceExit = setTimeout(() => {
+    console.error("[wedplan] shutdown timed out, exiting")
+    process.exit(1)
+  }, 10_000)
+  forceExit.unref()
+
+  server.close(async () => {
+    try {
+      await mongoClient.close()
+    } finally {
+      process.exit(0)
+    }
+  })
+}
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => {
+    void shutdown(signal)
+  })
+}
