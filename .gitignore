@@ -1,2 +1,6 @@
+# dependencies
 node_modules
-.env
+
+# environment files (the example is safe to commit)
+.env*
+!.env.example
