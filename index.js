@@ -252,6 +252,68 @@ app.get("/api/categories", async (_req, res) => {
 })
 
 /* -------------------------------------------------------------------------- */
+/* Image upload (ImgBB) — key stays server-side                               */
+/* -------------------------------------------------------------------------- */
+
+app.post("/api/upload", (req, res, next) => {
+  upload.single("image")(req, res, (error) => {
+    if (error) {
+      res.status(400).json({
+        error:
+          error.code === "LIMIT_FILE_SIZE"
+            ? "Image must be smaller than 5MB."
+            : error.message || "Invalid image upload.",
+      })
+      return
+    }
+    next()
+  })
+}, async (req, res) => {
+  try {
+    if (!process.env.IMGBB_API_KEY) {
+      res.status(500).json({ error: "Image hosting is not configured." })
+      return
+    }
+    if (!req.file) {
+      res.status(400).json({ error: "No image was uploaded." })
+      return
+    }
+
+    const form = new FormData()
+    form.append(
+      "image",
+      new Blob([req.file.buffer], { type: req.file.mimetype }),
+      req.file.originalname || "wedplan.jpg"
+    )
+    form.append("name", `wedplan-${Date.now()}`)
+
+    const response = await fetch(
+      `https://api.imgbb.com/1/upload?key=${process.env.IMGBB_API_KEY}`,
+      { method: "POST", body: form }
+    )
+    const payload = await response.json()
+
+    if (!response.ok || !payload?.success) {
+      res.status(502).json({
+        error:
+          payload?.error?.message || "ImgBB could not upload this image.",
+      })
+      return
+    }
+
+    res.status(201).json({
+      url: payload.data.url,
+      displayUrl: payload.data.display_url,
+      thumb: payload.data.thumb?.url ?? payload.data.url,
+      deleteUrl: payload.data.delete_url,
+    })
+  } catch (error) {
+    console.error("[upload]", error)
+    res.status(500).json({ error: "Image upload failed. Please try again." })
+  }
+})
+
+/* -------------------------------------------------------------------------- */
 /* Errors + bootstrap                                                         */
 /* -------------------------------------------------------------------------- */
 
