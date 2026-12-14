@@ -8,7 +8,8 @@
     "dev": "node --watch index.js",
     "start": "node index.js",
     "seed": "node scripts/seed.js",
-    "promote-admin": "node scripts/promote-admin.js"
+    "promote-admin": "node scripts/promote-admin.js",
+    "smoke": "node scripts/smoke-test.mjs"
   },
   "keywords": [],
   "author": "",
