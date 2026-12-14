@@ -448,6 +448,222 @@ app.get("/api/services/:id", async (req, res) => {
 })
 
 /* -------------------------------------------------------------------------- */
+/* Services — vendor                                                          */
+/* -------------------------------------------------------------------------- */
+
+app.get("/api/vendor/services", requireAuth, requireRole("vendor", "admin"), async (req, res) => {
+  try {
+    const query =
+      req.user.role === "admin" ? {} : { vendorId: req.userId }
+    const services = await servicesCollection
+      .find(query)
+      .sort({ createdAt: -1 })
+      .toArray()
+    res.json({ services })
+  } catch (error) {
+    console.error("[vendor:services]", error)
+    res.status(500).json({ error: "Could not load your services." })
+  }
+})
+
+app.post(
+  "/api/services",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    try {
+      const body = req.body ?? {}
+      const serviceName = clean(body.serviceName, 120)
+      const category = clean(body.category, 80)
+      const description = clean(body.description, 2000)
+      const location = clean(body.location, 120)
+      const price = parsePrice(body.price)
+      const images = normalizeImages(body.images)
+
+      if (!serviceName || !category || !description || !location) {
+        res.status(400).json({ error: "Please complete every required field." })
+        return
+      }
+      if (!CATEGORIES.includes(category)) {
+        res.status(400).json({ error: "Choose a valid service category." })
+        return
+      }
+      if (price === null) {
+        res.status(400).json({ error: "Enter a valid price." })
+        return
+      }
+      if (images.length === 0) {
+        res.status(400).json({ error: "Add at least one service image." })
+        return
+      }
+
+      if (!isPremium(req.user)) {
+        const activeCount = await servicesCollection.countDocuments({
+          vendorId: req.userId,
+          status: { $in: ["pending", "approved"] },
+        })
+        if (activeCount >= FREE_SERVICE_LIMIT) {
+          res.status(403).json({
+            error: `The Free plan includes ${FREE_SERVICE_LIMIT} active services. Upgrade to Premium for unlimited listings.`,
+            upgradeRequired: true,
+            limit: FREE_SERVICE_LIMIT,
+            count: activeCount,
+          })
+          return
+        }
+      }
+
+      const now = new Date()
+      const service = {
+        vendorId: req.userId,
+        vendorName: req.user.name ?? "",
+        vendorEmail: req.user.email ?? "",
+        vendorImage: req.user.image ?? "",
+        businessName: req.user.businessName ?? req.user.name ?? "",
+        serviceName,
+        category,
+        description,
+        price,
+        location,
+        images,
+        status: "pending",
+        isActive: true,
+        createdAt: now,
+        updatedAt: now,
+      }
+
+      const result = await servicesCollection.insertOne(service)
+      res.status(201).json({
+        service: { ...service, _id: result.insertedId },
+        message: "Service submitted for review.",
+      })
+    } catch (error) {
+      console.error("[services:create]", error)
+      res.status(500).json({ error: "Could not create this service." })
+    }
+  }
+)
+
+app.patch(
+  "/api/services/:id",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    try {
+      const service = await servicesCollection.findOne({
+        _id: toObjectId(req.params.id),
+      })
+      if (!service) {
+        res.status(404).json({ error: "Service not found." })
+        return
+      }
+      if (String(service.vendorId) !== req.userId) {
+        res.status(403).json({ error: "You can only edit your own services." })
+        return
+      }
+
+      const body = req.body ?? {}
+      const update = { updatedAt: new Date() }
+
+      if ("serviceName" in body) {
+        const value = clean(body.serviceName, 120)
+        if (!value) {
+          res.status(400).json({ error: "Service name is required." })
+          return
+        }
+        update.serviceName = value
+      }
+      if ("category" in body) {
+        const value = clean(body.category, 80)
+        if (!CATEGORIES.includes(value)) {
+          res.status(400).json({ error: "Choose a valid category." })
+          return
+        }
+        update.category = value
+      }
+      if ("description" in body) {
+        const value = clean(body.description, 2000)
+        if (!value) {
+          res.status(400).json({ error: "Description is required." })
+          return
+        }
+        update.description = value
+      }
+      if ("location" in body) {
+        const value = clean(body.location, 120)
+        if (!value) {
+          res.status(400).json({ error: "Location is required." })
+          return
+        }
+        update.location = value
+      }
+      if ("price" in body) {
+        const value = parsePrice(body.price)
+        if (value === null) {
+          res.status(400).json({ error: "Enter a valid price." })
+          return
+        }
+        update.price = value
+      }
+      if ("images" in body) {
+        const value = normalizeImages(body.images)
+        if (value.length === 0) {
+          res.status(400).json({ error: "Add at least one image." })
+          return
+        }
+        update.images = value
+      }
+      if ("isActive" in body) {
+        update.isActive = body.isActive === true
+      }
+
+      // A rejected service goes back to review once the vendor edits it.
+      if (service.status === "rejected") {
+        update.status = "pending"
+      }
+
+      await servicesCollection.updateOne(
+        { _id: toObjectId(req.params.id) },
+        { $set: update }
+      )
+      const fresh = await servicesCollection.findOne({
+        _id: toObjectId(req.params.id),
+      })
+      res.json({ service: fresh, message: "Service updated." })
+    } catch (error) {
+      console.error("[services:update]", error)
+      res.status(500).json({ error: "Could not update this service." })
+    }
+  }
+)
+
+app.delete(
+  "/api/services/:id",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    try {
+      const service = await servicesCollection.findOne({
+        _id: toObjectId(req.params.id),
+      })
+      if (!service) {
+        res.status(404).json({ error: "Service not found." })
+        return
+      }
+      if (String(service.vendorId) !== req.userId) {
+        res.status(403).json({ error: "You can only delete your own services." })
+        return
+      }
+      await servicesCollection.deleteOne({ _id: toObjectId(req.params.id) })
+      res.json({ message: "Service deleted." })
+    } catch (error) {
+      console.error("[services:delete]", error)
+      res.status(500).json({ error: "Could not delete this service." })
+    }
+  }
+)
+
+/* -------------------------------------------------------------------------- */
 /* Errors + bootstrap                                                         */
 /* -------------------------------------------------------------------------- */
 
