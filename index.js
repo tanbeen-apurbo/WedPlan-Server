@@ -1,0 +1,291 @@
+import express from "express"
+import cors from "cors"
+import multer from "multer"
+import dotenv from "dotenv"
+import Stripe from "stripe"
+import { fromNodeHeaders, toNodeHandler } from "better-auth/node"
+import { ObjectId } from "mongodb"
+
+import { auth } from "./auth.js"
+import {
+  connectMongo,
+  db,
+  findUserById,
+  toObjectId,
+  userIdOf,
+} from "./db.js"
+
+dotenv.config()
+
+const PORT = process.env.PORT || 5000
+const CLIENT_URL = (
+  process.env.CLIENT_URL ||
+  process.env.CLIENT_URLS?.split(",")[0] ||
+  "http://localhost:3000"
+).trim()
+const CLIENT_URLS = (process.env.CLIENT_URLS || CLIENT_URL)
+  .split(",")
+  .map((value) => value.trim())
+  .filter(Boolean)
+
+const stripe = process.env.STRIPE_SECRET_KEY
+  ? new Stripe(process.env.STRIPE_SECRET_KEY)
+  : null
+
+const app = express()
+
+app.set("trust proxy", 1)
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || CLIENT_URLS.includes(origin)) {
+        callback(null, true)
+        return
+      }
+      callback(null, false)
+    },
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+  })
+)
+
+// Better Auth must see the raw request, so mount it before body parsers.
+app.all("/api/auth/*splat", toNodeHandler(auth))
+
+app.use(express.json({ limit: "2mb" }))
+
+const usersCollection = db.collection("user")
+const servicesCollection = db.collection("service")
+const bookingsCollection = db.collection("booking")
+const transactionsCollection = db.collection("transaction")
+
+const CATEGORIES = [
+  "Photography & Videography",
+  "Wedding Venues",
+  "Decoration & Florist",
+  "Catering Services",
+  "Makeup & Styling",
+  "Wedding Fashion",
+]
+
+const FREE_SERVICE_LIMIT = 3
+const SERVICE_STATUSES = ["pending", "approved", "rejected", "disabled"]
+const BOOKING_STATUSES = ["pending", "accepted", "rejected", "cancelled"]
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter(_req, file, callback) {
+    if (!file.mimetype.startsWith("image/")) {
+      callback(new Error("Only image files are allowed."))
+      return
+    }
+    callback(null, true)
+  },
+})
+
+/* -------------------------------------------------------------------------- */
+/* Helpers                                                                    */
+/* -------------------------------------------------------------------------- */
+
+function clean(value, max = 500) {
+  return typeof value === "string" ? value.trim().slice(0, max) : ""
+}
+
+function parsePrice(value) {
+  const price = typeof value === "number" ? value : Number(value)
+  if (!Number.isFinite(price) || price < 0) return null
+  return Math.round(price * 100) / 100
+}
+
+function isPremium(user) {
+  return Boolean(
+    user && (user.premium === true || user.subscriptionPlan === "premium")
+  )
+}
+
+function publicUser(user) {
+  if (!user) return null
+  return {
+    id: userIdOf(user),
+    name: user.name ?? "",
+    email: user.email ?? "",
+    image: user.image ?? "",
+    role: user.role ?? "customer",
+    isBlocked: user.isBlocked === true,
+    premium: isPremium(user),
+    subscriptionPlan: user.subscriptionPlan ?? "free",
+    businessName: user.businessName ?? "",
+    phone: user.phone ?? "",
+    bio: user.bio ?? "",
+    city: user.city ?? "",
+    createdAt: user.createdAt ?? null,
+  }
+}
+
+/**
+ * Verifies the Better Auth session. Supports both the HTTP-only session cookie
+ * and `Authorization: Bearer <session token>` (Better Auth bearer plugin).
+ * The user and role always come from the database, never from the client.
+ */
+async function getSessionUser(req) {
+  try {
+    const session = await auth.api.getSession({
+      headers: fromNodeHeaders(req.headers),
+    })
+
+    if (session?.user) {
+      const user = (await findUserById(session.user.id)) ?? session.user
+      return { user, session: session.session }
+    }
+  } catch {
+    // Fall through to the bearer token lookup.
+  }
+
+  const header = req.headers.authorization
+  const token =
+    typeof header === "string" && header.startsWith("Bearer ")
+      ? header.slice(7).trim()
+      : ""
+
+  if (!token) return null
+
+  const stored = await db.collection("session").findOne({ token })
+  if (!stored) return null
+
+  const expiresAt = stored.expiresAt ? new Date(stored.expiresAt) : null
+  if (expiresAt && expiresAt.getTime() < Date.now()) return null
+
+  const user = await findUserById(stored.userId)
+  if (!user) return null
+
+  return { user, session: stored }
+}
+
+async function requireAuth(req, res, next) {
+  const result = await getSessionUser(req)
+
+  if (!result?.user) {
+    res.status(401).json({ error: "Unauthorized. Please sign in." })
+    return
+  }
+
+  if (result.user.isBlocked === true) {
+    res.status(403).json({
+      error: "Your account is blocked. Please contact WedPlan support.",
+      blocked: true,
+    })
+    return
+  }
+
+  req.user = result.user
+  req.userId = userIdOf(result.user)
+  req.authSession = result.session
+  next()
+}
+
+function requireRole(...roles) {
+  return (req, res, next) => {
+    if (!req.user) {
+      res.status(401).json({ error: "Unauthorized. Please sign in." })
+      return
+    }
+    if (!roles.includes(req.user.role)) {
+      res.status(403).json({
+        error: `Forbidden. This action requires the ${roles.join(
+          " or "
+        )} role.`,
+      })
+      return
+    }
+    next()
+  }
+}
+
+function publicServiceFilter() {
+  return { status: "approved", isActive: { $ne: false } }
+}
+
+function normalizeImages(value) {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter((image) => typeof image === "string" && image.trim())
+    .map((image) => image.trim())
+    .slice(0, 6)
+}
+
+/* -------------------------------------------------------------------------- */
+/* Health + categories                                                        */
+/* -------------------------------------------------------------------------- */
+
+app.get("/", (_req, res) => {
+  res.json({ ok: true, service: "WedPlan API" })
+})
+
+app.get("/api/health", (_req, res) => {
+  res.json({ ok: true, time: new Date().toISOString() })
+})
+
+app.get("/api/categories", async (_req, res) => {
+  try {
+    const counts = await servicesCollection
+      .aggregate([
+        { $match: publicServiceFilter() },
+        { $group: { _id: "$category", count: { $sum: 1 } } },
+      ])
+      .toArray()
+
+    const countMap = new Map(counts.map((row) => [row._id, row.count]))
+
+    res.json({
+      categories: CATEGORIES.map((name) => ({
+        name,
+        count: countMap.get(name) ?? 0,
+      })),
+    })
+  } catch (error) {
+    console.error("[categories]", error)
+    res.status(500).json({ error: "Could not load categories." })
+  }
+})
+
+/* -------------------------------------------------------------------------- */
+/* Errors + bootstrap                                                         */
+/* -------------------------------------------------------------------------- */
+
+app.use((req, res) => {
+  res.status(404).json({ error: `Route not found: ${req.method} ${req.path}` })
+})
+
+app.use((error, _req, res, _next) => {
+  console.error("[unhandled]", error)
+  res.status(500).json({ error: "Something went wrong on the server." })
+})
+
+async function ensureIndexes() {
+  await Promise.all([
+    transactionsCollection.createIndex(
+      { stripeSessionId: 1 },
+      { unique: true, sparse: true }
+    ),
+    servicesCollection.createIndex({ vendorId: 1, status: 1 }),
+    servicesCollection.createIndex({ category: 1, location: 1 }),
+    bookingsCollection.createIndex({ vendorId: 1, status: 1 }),
+    bookingsCollection.createIndex({ customerId: 1, createdAt: -1 }),
+  ])
+}
+
+await connectMongo()
+await ensureIndexes()
+
+app.listen(PORT, () => {
+  console.log(`[wedplan] API listening on http://localhost:${PORT}`)
+  console.log(`[wedplan] allowed client origins: ${CLIENT_URLS.join(", ")}`)
+  console.log(
+    `[wedplan] premium price id configured: ${Boolean(
+      process.env.STRIPE_PRICE_ID
+    )}`
+  )
+})
