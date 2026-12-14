@@ -57,6 +57,19 @@ app.all("/api/auth/*splat", toNodeHandler(auth))
 
 app.use(express.json({ limit: "2mb" }))
 
+// Lightweight access log with status + duration. Hosts like Render/Railway only
+// surface stdout, and the timings make slow endpoints easy to spot.
+app.use((req, res, next) => {
+  const startedAt = process.hrtime.bigint()
+  res.on("finish", () => {
+    const durationMs = Number(process.hrtime.bigint() - startedAt) / 1e6
+    console.log(
+      `[http] ${req.method} ${req.originalUrl} -> ${res.statusCode} (${durationMs.toFixed(1)}ms)`
+    )
+  })
+  next()
+})
+
 const usersCollection = db.collection("user")
 const servicesCollection = db.collection("service")
 const bookingsCollection = db.collection("booking")
