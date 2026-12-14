@@ -879,6 +879,221 @@ app.patch(
 )
 
 /* -------------------------------------------------------------------------- */
+/* Stripe — Checkout + server-side verification (no webhooks)                 */
+/* -------------------------------------------------------------------------- */
+
+const PREMIUM_AMOUNT_LABEL = 49
+
+app.get(
+  "/api/stripe/status",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    res.json({
+      premium: isPremium(req.user),
+      subscriptionPlan: req.user.subscriptionPlan ?? "free",
+      businessName: req.user.businessName ?? "",
+    })
+  }
+)
+
+app.post(
+  "/api/stripe/create-checkout-session",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    try {
+      if (!stripe || !process.env.STRIPE_PRICE_ID) {
+        res.status(500).json({ error: "Stripe is not configured on the server." })
+        return
+      }
+      if (isPremium(req.user)) {
+        res.status(409).json({
+          error: "You are already a Premium vendor.",
+          alreadyPremium: true,
+        })
+        return
+      }
+
+      const successUrl = `${CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`
+      const cancelUrl = `${CLIENT_URL}/payment/cancel`
+
+      const session = await stripe.checkout.sessions.create({
+        mode: "payment",
+        customer_email: req.user.email,
+        client_reference_id: req.userId,
+        line_items: [{ price: process.env.STRIPE_PRICE_ID, quantity: 1 }],
+        metadata: {
+          userId: req.userId,
+          email: req.user.email ?? "",
+          plan: "premium",
+        },
+        success_url: successUrl,
+        cancel_url: cancelUrl,
+        allow_promotion_codes: true,
+      })
+
+      // Remember the session so the verify endpoint can confirm ownership.
+      await db.collection("checkout_session").updateOne(
+        { stripeSessionId: session.id },
+        {
+          $setOnInsert: {
+            stripeSessionId: session.id,
+            userId: req.userId,
+            email: req.user.email ?? "",
+            status: "created",
+            createdAt: new Date(),
+          },
+        },
+        { upsert: true }
+      )
+
+      res.status(201).json({ url: session.url, sessionId: session.id })
+    } catch (error) {
+      console.error("[stripe:checkout]", error)
+      if (error?.type === "StripeInvalidRequestError" && error?.code === "resource_missing") {
+        res.status(500).json({
+          error:
+            "Premium checkout is temporarily unavailable: the configured Stripe price was not found for this Stripe account.",
+          code: "STRIPE_PRICE_UNAVAILABLE",
+        })
+        return
+      }
+      res.status(500).json({ error: "Could not start checkout. Please try again." })
+    }
+  }
+)
+
+app.post(
+  "/api/stripe/verify-payment",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    try {
+      if (!stripe || !process.env.STRIPE_PRICE_ID) {
+        res.status(500).json({ error: "Stripe is not configured on the server." })
+        return
+      }
+
+      const sessionId = clean(req.body?.sessionId, 200)
+      if (!sessionId) {
+        res.status(400).json({ error: "sessionId is required." })
+        return
+      }
+
+      const session = await stripe.checkout.sessions.retrieve(sessionId, {
+        expand: ["line_items.data.price"],
+      })
+
+      if (session.mode !== "payment") {
+        res.status(400).json({ error: "Unexpected checkout mode." })
+        return
+      }
+      if (session.payment_status !== "paid" || session.status !== "complete") {
+        res.status(400).json({
+          success: false,
+          error: "This payment has not been completed.",
+        })
+        return
+      }
+
+      const metadataUserId = String(session.metadata?.userId ?? "")
+      if (!metadataUserId || metadataUserId !== req.userId) {
+        res.status(403).json({
+          success: false,
+          error: "This payment does not belong to your account.",
+        })
+        return
+      }
+
+      const lineItems = session.line_items?.data ?? []
+      const expectedPrice = process.env.STRIPE_PRICE_ID
+      const matches =
+        lineItems.length === 1 &&
+        lineItems[0]?.price?.id === expectedPrice &&
+        lineItems[0]?.quantity === 1
+
+      if (!matches) {
+        res.status(400).json({
+          success: false,
+          error: "The purchased plan does not match WedPlan Premium.",
+        })
+        return
+      }
+
+      // Idempotent: the unique session id means repeated verifications are safe.
+      const record = {
+        vendorId: req.userId,
+        vendorEmail: req.user.email ?? "",
+        vendorName: req.user.businessName || req.user.name || "",
+        plan: "premium",
+        amount: (session.amount_total ?? 0) / 100,
+        currency: session.currency ?? "usd",
+        stripeSessionId: session.id,
+        stripePaymentIntentId:
+          typeof session.payment_intent === "string"
+            ? session.payment_intent
+            : session.payment_intent?.id ?? "",
+        priceId: lineItems[0]?.price?.id ?? "",
+        status: "paid",
+        paymentStatus: session.payment_status,
+        customerEmail: session.customer_details?.email ?? req.user.email ?? "",
+        createdAt: new Date(),
+        verifiedAt: new Date(),
+      }
+
+      const insert = await transactionsCollection.updateOne(
+        { stripeSessionId: session.id },
+        { $setOnInsert: record },
+        { upsert: true }
+      )
+
+      await usersCollection.updateOne(
+        { _id: toObjectId(req.user._id) },
+        {
+          $set: {
+            premium: true,
+            subscriptionPlan: "premium",
+            premiumActivatedAt: new Date(),
+            premiumSessionId: session.id,
+            updatedAt: new Date(),
+          },
+        }
+      )
+
+      await db.collection("checkout_session").updateOne(
+        { stripeSessionId: session.id },
+        { $set: { status: "completed", verifiedAt: new Date() } }
+      )
+
+      const fresh = await findUserById(req.user._id)
+
+      res.json({
+        success: true,
+        alreadyVerified: insert.upsertedCount === 0,
+        message: "Premium activated. Welcome to WedPlan Premium!",
+        user: publicUser(fresh),
+        transaction: record,
+      })
+    } catch (error) {
+      console.error("[stripe:verify]", error)
+      if (error?.type === "StripeInvalidRequestError") {
+        res.status(400).json({
+          success: false,
+          error:
+            "We could not find that checkout session in Stripe. Check the receipt link or contact support.",
+        })
+        return
+      }
+      res.status(500).json({
+        success: false,
+        error: "Could not verify this payment. Please try again.",
+      })
+    }
+  }
+)
+
+/* -------------------------------------------------------------------------- */
 /* Errors + bootstrap                                                         */
 /* -------------------------------------------------------------------------- */
 
