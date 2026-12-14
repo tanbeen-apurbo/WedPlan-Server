@@ -314,6 +314,55 @@ app.post("/api/upload", (req, res, next) => {
 })
 
 /* -------------------------------------------------------------------------- */
+/* Users                                                                      */
+/* -------------------------------------------------------------------------- */
+
+app.get("/api/users/me", requireAuth, async (req, res) => {
+  res.json({ user: publicUser(req.user) })
+})
+
+app.patch("/api/users/me", requireAuth, async (req, res) => {
+  try {
+    const body = req.body ?? {}
+    const update = {}
+
+    if ("name" in body) {
+      const name = clean(body.name, 80)
+      if (name.length < 2) {
+        res.status(400).json({ error: "Name must be at least 2 characters." })
+        return
+      }
+      update.name = name
+    }
+    if ("image" in body) update.image = clean(body.image, 500)
+    if ("businessName" in body && req.user.role === "vendor") {
+      update.businessName = clean(body.businessName, 120)
+    }
+    if ("phone" in body) update.phone = clean(body.phone, 40)
+    if ("city" in body) update.city = clean(body.city, 80)
+    if ("bio" in body) update.bio = clean(body.bio, 500)
+
+    // Roles, premium, and block state are never writable here.
+    if (Object.keys(update).length === 0) {
+      res.status(400).json({ error: "Nothing to update." })
+      return
+    }
+
+    update.updatedAt = new Date()
+    await usersCollection.updateOne(
+      { _id: toObjectId(req.user._id) },
+      { $set: update }
+    )
+
+    const fresh = await findUserById(req.user._id)
+    res.json({ user: publicUser(fresh), message: "Profile updated." })
+  } catch (error) {
+    console.error("[users/me]", error)
+    res.status(500).json({ error: "Could not update your profile." })
+  }
+})
+
+/* -------------------------------------------------------------------------- */
 /* Errors + bootstrap                                                         */
 /* -------------------------------------------------------------------------- */
 
