@@ -1094,6 +1094,139 @@ app.post(
 )
 
 /* -------------------------------------------------------------------------- */
+/* Dashboard stats                                                            */
+/* -------------------------------------------------------------------------- */
+
+app.get(
+  "/api/stats/vendor",
+  requireAuth,
+  requireRole("vendor"),
+  async (req, res) => {
+    try {
+      const [totalServices, activeServices, pendingBookings, acceptedBookings, bookings] =
+        await Promise.all([
+          servicesCollection.countDocuments({ vendorId: req.userId }),
+          servicesCollection.countDocuments({
+            vendorId: req.userId,
+            status: "approved",
+            isActive: { $ne: false },
+          }),
+          bookingsCollection.countDocuments({
+            vendorId: req.userId,
+            status: "pending",
+          }),
+          bookingsCollection.countDocuments({
+            vendorId: req.userId,
+            status: "accepted",
+          }),
+          bookingsCollection.countDocuments({ vendorId: req.userId }),
+        ])
+
+      res.json({
+        stats: {
+          totalServices,
+          activeServices,
+          pendingBookings,
+          acceptedBookings,
+          totalBookings: bookings,
+          premium: isPremium(req.user),
+          subscriptionPlan: req.user.subscriptionPlan ?? "free",
+          freeLimit: FREE_SERVICE_LIMIT,
+        },
+      })
+    } catch (error) {
+      console.error("[stats:vendor]", error)
+      res.status(500).json({ error: "Could not load vendor stats." })
+    }
+  }
+)
+
+app.get(
+  "/api/stats/customer",
+  requireAuth,
+  requireRole("customer"),
+  async (req, res) => {
+    try {
+      const [total, pending, accepted, rejected, cancelled] = await Promise.all([
+        bookingsCollection.countDocuments({ customerId: req.userId }),
+        bookingsCollection.countDocuments({
+          customerId: req.userId,
+          status: "pending",
+        }),
+        bookingsCollection.countDocuments({
+          customerId: req.userId,
+          status: "accepted",
+        }),
+        bookingsCollection.countDocuments({
+          customerId: req.userId,
+          status: "rejected",
+        }),
+        bookingsCollection.countDocuments({
+          customerId: req.userId,
+          status: "cancelled",
+        }),
+      ])
+      res.json({
+        stats: { total, pending, accepted, rejected, cancelled },
+      })
+    } catch (error) {
+      console.error("[stats:customer]", error)
+      res.status(500).json({ error: "Could not load your stats." })
+    }
+  }
+)
+
+app.get(
+  "/api/stats/admin",
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+    try {
+      const [
+        totalUsers,
+        totalVendors,
+        totalCustomers,
+        totalServices,
+        pendingServices,
+        totalTransactions,
+        revenue,
+        totalBookings,
+      ] = await Promise.all([
+        usersCollection.countDocuments({}),
+        usersCollection.countDocuments({ role: "vendor" }),
+        usersCollection.countDocuments({ role: "customer" }),
+        servicesCollection.countDocuments({}),
+        servicesCollection.countDocuments({ status: "pending" }),
+        transactionsCollection.countDocuments({ status: "paid" }),
+        transactionsCollection
+          .aggregate([
+            { $match: { status: "paid" } },
+            { $group: { _id: null, total: { $sum: "$amount" } } },
+          ])
+          .toArray(),
+        bookingsCollection.countDocuments({}),
+      ])
+
+      res.json({
+        stats: {
+          totalUsers,
+          totalVendors,
+          totalCustomers,
+          totalServices,
+          pendingServices,
+          totalTransactions,
+          totalBookings,
+          revenue: revenue[0]?.total ?? 0,
+        },
+      })
+    } catch (error) {
+      console.error("[stats:admin]", error)
+      res.status(500).json({ error: "Could not load admin stats." })
+    }
+  }
+)
+
+/* -------------------------------------------------------------------------- */
 /* Errors + bootstrap                                                         */
 /* -------------------------------------------------------------------------- */
 
